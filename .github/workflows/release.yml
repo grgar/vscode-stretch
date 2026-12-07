@@ -40,23 +40,43 @@ jobs:
       id-token: write
     env:
       TAG: ${{ needs.tag.outputs.tag || github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
-      OVSX_PAT: ${{ secrets.OVSX_PAT }}
+      # Only whether the Open VSX token is set, for the step's `if`: a step's own env and the
+      # secrets context aren't available there. The tokens (GH_TOKEN and the publish tokens) are
+      # set only on the steps that use them, so install scripts, tests and packaging never see them.
+      HAS_OVSX_PAT: ${{ secrets.OVSX_PAT != '' }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.tag.outputs.tag || github.ref_name }}
           fetch-depth: 0
+          persist-credentials: false # nothing here pushes, and later steps shouldn't be able to read the token
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
+      # npm 12 doesn't run dependency install scripts unless approved, matching local
+      # development; Node 22 ships npm 10, which runs them all.
+      - run: npm install -g npm@12
       - run: npm ci
-      - name: Generate release notes
-        run: gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" --jq .body >"$RUNNER_TEMP/notes.md"
+      # The release (draft or published) for this tag must already exist: its body is the
+      # changelog entry for this version. Never generate notes; fail before anything is published.
+      - name: Read release notes from existing GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Listing (unlike `gh release view`) includes drafts, which the token can see with contents: write.
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq '.[] | select(.tag_name == env.TAG) | @json' | head -n1)
+          if [ -z "$release" ]; then
+            echo "::error::No GitHub release (draft or published) exists for $TAG. Create one first, with the notes to use as the changelog."
+            exit 1
+          fi
+          jq -r '.body // ""' <<<"$release" >"$RUNNER_TEMP/notes.md"
       # CHANGELOG.md is never committed; it ships only inside the .vsix,
       # where the Marketplace renders it as the extension's changelog tab.
       - name: Generate CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           {
             echo "# Changelog"
@@ -73,7 +93,11 @@ jobs:
       - name: Publish to Visual Studio Marketplace
         run: npx vsce publish --oidc -i *.vsix
       - name: Publish to Open VSX
-        if: env.OVSX_PAT != ''
+        if: env.HAS_OVSX_PAT == 'true'
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: npx ovsx publish *.vsix
-      - name: Create GitHub release
-        run: gh release create "$TAG" --notes-file "$RUNNER_TEMP/notes.md" *.vsix
+      - name: Attach .vsix to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" *.vsix --clobber

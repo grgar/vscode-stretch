@@ -17,6 +17,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      # npm 12 doesn't run dependency install scripts unless approved, matching local
+      # development; Node 22 ships npm 10, which runs them all.
+      - run: npm install -g npm@12
       - run: npm ci
       # Needs no secrets, so it also works for pull requests from forks.
       - name: Package
